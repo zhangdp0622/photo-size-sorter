@@ -2,7 +2,7 @@ import Foundation
 import Photos
 
 @MainActor
-final class PhotoLibraryManager: ObservableObject, PHPhotoLibraryChangeObserver {
+final class PhotoLibraryManager: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
 
     enum LoadState: Equatable {
         case idle
@@ -91,7 +91,7 @@ final class PhotoLibraryManager: ObservableObject, PHPhotoLibraryChangeObserver 
         state = .loading
 
         let options = PHFetchOptions()
-        options.includeAssetSourceTypes = [.typeUserLibrary, .typeiCloudShared]
+        options.includeAssetSourceTypes = [.typeUserLibrary, .typeCloudShared]
         options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
         let result = PHAsset.fetchAssets(with: options)
 
@@ -104,10 +104,10 @@ final class PhotoLibraryManager: ObservableObject, PHPhotoLibraryChangeObserver 
             // 主资源取最大的一份，避免「原图 + 编辑图」重复计数；Live Photo 再叠加配对视频/音频。
             let primaryTypes: [PHAssetResourceType] = [.photo, .video, .fullSizePhoto, .fullSizeVideo]
             let primarySize = resources.filter { primaryTypes.contains($0.type) }
-                .map(\.dataSize)
+                .map(Self.resourceByteSize)
                 .max() ?? 0
             let pairedSize = resources.filter { $0.type == .pairedVideo || $0.type == .audio }
-                .reduce(Int64(0)) { $0 + $1.dataSize }
+                .reduce(Int64(0)) { $0 + Self.resourceByteSize($1) }
             let size = primarySize + pairedSize
 
             let kind: AssetItem.MediaKind
@@ -145,6 +145,11 @@ final class PhotoLibraryManager: ObservableObject, PHPhotoLibraryChangeObserver 
             descending ? $0.byteSize > $1.byteSize : $0.byteSize < $1.byteSize
         }
         state = .loaded(items: sorted, limited: limited)
+    }
+
+    // dataSize 是 iOS 27 SDK 才公开的属性；当前 CI 用 Xcode 16.4，改用 KVC 读取旧键。
+    private static func resourceByteSize(_ resource: PHAssetResource) -> Int64 {
+        (resource.value(forKey: "fileSize") as? NSNumber)?.int64Value ?? 0
     }
 
     nonisolated func photoLibraryDidChange(_ changeInstance: PHChange) {
