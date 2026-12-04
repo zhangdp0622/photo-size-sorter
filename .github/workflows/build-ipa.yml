@@ -1,0 +1,48 @@
+# GitHub Actions 版：云端编译未签名 IPA
+# 触发：push 到 main/master 自动跑；也可在 Actions 页手动 Run workflow
+# 不需要任何证书、Team ID、Secrets
+
+name: GitHub 编译未签名 IPA
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      # project.yml -> Xcode 工程，免本地 Mac
+      - name: 安装 XcodeGen
+        run: brew install xcodegen
+
+      - name: 生成 Xcode 工程
+        run: xcodegen generate
+
+      # 故意不签名：后续在 Windows 用 Sideloadly + 免费 Apple ID 重签
+      - name: 编译未签名 App
+        run: |
+          xcodebuild -project PhotoSizeSorter.xcodeproj \
+            -scheme PhotoSizeSorter \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            build
+
+      - name: 打包为 IPA
+        run: |
+          mkdir -p Payload output
+          cp -R build/Build/Products/Release-iphoneos/PhotoSizeSorter.app Payload/
+          zip -qr output/PhotoSizeSorter-unsigned.ipa Payload
+
+      - name: 上传 IPA 构建产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: PhotoSizeSorter-unsigned-ipa
+          path: output/*.ipa

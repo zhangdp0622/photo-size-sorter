@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDisplayName</key>
+	<string>相册体积排行</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>仅用于读取本机照片和视频的文件大小并排序，不会上传任何内容。</string>
+	<key>UILaunchScreen</key>
+	<dict/>
+</dict>
+</plist>
