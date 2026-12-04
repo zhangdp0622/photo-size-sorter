@@ -59,13 +59,13 @@ final class PhotoLibraryManager: ObservableObject, PHPhotoLibraryChangeObserver 
     }
 
     func requestAccessIfNeeded() async {
-        switch PHPhotoLibrary.authorizationStatus(for: .readOnly) {
+        switch PHPhotoLibrary.authorizationStatus(for: .readWrite) {
         case .notDetermined:
             state = .requesting
-            let status = await PHPhotoLibrary.requestAuthorization(for: .readOnly)
+            let status = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
             await apply(status: status)
         case .authorized, .limited, .denied, .restricted:
-            await apply(status: PHPhotoLibrary.authorizationStatus(for: .readOnly))
+            await apply(status: PHPhotoLibrary.authorizationStatus(for: .readWrite))
         @unknown default:
             state = .failed("系统返回了未知的相册权限状态")
         }
@@ -87,11 +87,11 @@ final class PhotoLibraryManager: ObservableObject, PHPhotoLibraryChangeObserver 
     }
 
     func load(limited: Bool? = nil) async {
-        let isLimited = limited ?? (PHPhotoLibrary.authorizationStatus(for: .readOnly) == .limited)
+        let isLimited = limited ?? (PHPhotoLibrary.authorizationStatus(for: .readWrite) == .limited)
         state = .loading
 
         let options = PHFetchOptions()
-        options.includeAssetSourceTypes = [.typeUserLibrary, .typeiCloudShared, .typeiCloudPhotostream]
+        options.includeAssetSourceTypes = [.typeUserLibrary, .typeiCloudShared]
         options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
         let result = PHAsset.fetchAssets(with: options)
 
@@ -104,10 +104,10 @@ final class PhotoLibraryManager: ObservableObject, PHPhotoLibraryChangeObserver 
             // 主资源取最大的一份，避免「原图 + 编辑图」重复计数；Live Photo 再叠加配对视频/音频。
             let primaryTypes: [PHAssetResourceType] = [.photo, .video, .fullSizePhoto, .fullSizeVideo]
             let primarySize = resources.filter { primaryTypes.contains($0.type) }
-                .map(\.fileSize)
+                .map(\.dataSize)
                 .max() ?? 0
             let pairedSize = resources.filter { $0.type == .pairedVideo || $0.type == .audio }
-                .reduce(Int64(0)) { $0 + $1.fileSize }
+                .reduce(Int64(0)) { $0 + $1.dataSize }
             let size = primarySize + pairedSize
 
             let kind: AssetItem.MediaKind
@@ -137,7 +137,7 @@ final class PhotoLibraryManager: ObservableObject, PHPhotoLibraryChangeObserver 
     }
 
     func resort() {
-        sortItems(limited: PHPhotoLibrary.authorizationStatus(for: .readOnly) == .limited)
+        sortItems(limited: PHPhotoLibrary.authorizationStatus(for: .readWrite) == .limited)
     }
 
     private func sortItems(limited: Bool) {
