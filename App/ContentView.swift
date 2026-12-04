@@ -1,5 +1,4 @@
 import SwiftUI
-import Photos
 import UIKit
 
 struct ContentView: View {
@@ -60,10 +59,9 @@ struct ContentView: View {
             List {
                 if limited {
                     Section {
-                        Button("管理可见照片", action: presentLimitedPicker)
-                            .accessibilityLabel("管理有限访问中可见的照片")
-                    } footer: {
-                        Text("当前为「有限访问」，仅统计你已允许查看的照片。")
+                        Text("当前为「有限访问」，仅统计你已允许查看的照片。可在系统设置中管理可见范围。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
                 }
 
@@ -150,14 +148,6 @@ struct ContentView: View {
         UIApplication.shared.open(url)
     }
 
-    private func presentLimitedPicker() {
-        guard let scene = UIApplication.shared.connectedScenes
-                .compactMap({ $0 as? UIWindowScene })
-                .first(where: { $0.activationState == .foregroundActive }),
-              let root = scene.windows.first(where: { $0.isKeyWindow })?.rootViewController
-        else { return }
-        PHPhotoLibrary.shared().presentLimitedLibraryPicker(from: root)
-    }
 }
 
 private struct StatusView: View {
