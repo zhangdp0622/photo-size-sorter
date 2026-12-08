@@ -1,6 +1,24 @@
 import Foundation
 import Photos
 
+enum MediaCategory: String, CaseIterable, Identifiable {
+    case video = "视频"
+    case image = "图片"
+    case gif = "GIF"
+    case livePhoto = "实况动图"
+
+    var id: String { rawValue }
+
+    var symbolName: String {
+        switch self {
+        case .video: return "video"
+        case .image: return "photo"
+        case .gif: return "photo"
+        case .livePhoto: return "livephoto"
+        }
+    }
+}
+
 @MainActor
 final class PhotoLibraryManager: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
 
@@ -14,26 +32,10 @@ final class PhotoLibraryManager: NSObject, ObservableObject, PHPhotoLibraryChang
     }
 
     struct AssetItem: Identifiable, Equatable {
-        enum MediaKind: String {
-            case image = "照片"
-            case video = "视频"
-            case livePhoto = "实况照片"
-            case unknown = "其他"
-
-            var symbolName: String {
-                switch self {
-                case .image: return "photo"
-                case .video: return "video"
-                case .livePhoto: return "livephoto"
-                case .unknown: return "square.on.circle"
-                }
-            }
-        }
-
         let id: String
         let filename: String
         let byteSize: Int64
-        let kind: MediaKind
+        let category: MediaCategory
         let creationDate: Date?
         let asset: PHAsset
 
@@ -101,7 +103,7 @@ final class PhotoLibraryManager: NSObject, ObservableObject, PHPhotoLibraryChang
         result.enumerateObjects { asset, _, _ in
             let resources = PHAssetResource.assetResources(for: asset)
 
-            // 主资源取最大的一份，避免「原图 + 编辑图」重复计数；Live Photo 再叠加配对视频/音频。
+            // 主资源取最大的一份；Live Photo 叠加配对视频/音频，避免重复计数。
             let primaryTypes: [PHAssetResourceType] = [.photo, .video, .fullSizePhoto, .fullSizeVideo]
             let primarySize = resources.filter { primaryTypes.contains($0.type) }
                 .map(Self.resourceByteSize)
@@ -110,22 +112,14 @@ final class PhotoLibraryManager: NSObject, ObservableObject, PHPhotoLibraryChang
                 .reduce(Int64(0)) { $0 + Self.resourceByteSize($1) }
             let size = primarySize + pairedSize
 
-            let kind: AssetItem.MediaKind
-            switch asset.mediaType {
-            case .image:
-                kind = asset.mediaSubtypes.contains(.photoLive) ? .livePhoto : .image
-            case .video:
-                kind = .video
-            default:
-                kind = .unknown
-            }
+            let category = Self.categorize(asset: asset, resources: resources)
 
             items.append(
                 AssetItem(
                     id: asset.localIdentifier,
                     filename: resources.first?.originalFilename ?? "未命名",
                     byteSize: size,
-                    kind: kind,
+                    category: category,
                     creationDate: asset.creationDate,
                     asset: asset
                 )
@@ -134,6 +128,27 @@ final class PhotoLibraryManager: NSObject, ObservableObject, PHPhotoLibraryChang
 
         allItems = items
         sortItems(limited: isLimited)
+    }
+
+    /// 相册里的 GIF 存成 image 类型，靠资源 UTI / 文件名后缀识别。
+    /// 实况动图同样是 image + .photoLive，需要放在 GIF 之前判断。
+    private static func categorize(asset: PHAsset, resources: [PHAssetResource]) -> MediaCategory {
+        switch asset.mediaType {
+        case .video:
+            return .video
+        case .image:
+            if asset.mediaSubtypes.contains(.photoLive) {
+                return .livePhoto
+            }
+            let isGIF = resources.contains { resource in
+                let uti = resource.uniformTypeIdentifier.lowercased()
+                let name = resource.originalFilename.lowercased()
+                return uti == "com.compuserve.gif" || name.hasSuffix(".gif")
+            }
+            return isGIF ? .gif : .image
+        default:
+            return .image
+        }
     }
 
     func resort() {
@@ -147,7 +162,19 @@ final class PhotoLibraryManager: NSObject, ObservableObject, PHPhotoLibraryChang
         state = .loaded(items: sorted, limited: limited)
     }
 
-    // dataSize 是 iOS 27 SDK 才公开的属性；当前 CI 用 Xcode 16.4，改用 KVC 读取旧键。
+    func items(for category: MediaCategory) -> [AssetItem] {
+        guard case .loaded(let items, _) = state else { return [] }
+        return items.filter { $0.category == category }
+    }
+
+    func delete(items: [AssetItem]) async throws {
+        let assets = items.map { $0.asset } as NSArray
+        try await PHPhotoLibrary.shared().performChanges {
+            PHAssetChangeRequest.deleteAssets(assets)
+        }
+    }
+
+    // dataSize 是 iOS 27 SDK 才公开的属性；CI 用 Xcode 16.4，改用 KVC 读取旧键。
     private static func resourceByteSize(_ resource: PHAssetResource) -> Int64 {
         (resource.value(forKey: "fileSize") as? NSNumber)?.int64Value ?? 0
     }

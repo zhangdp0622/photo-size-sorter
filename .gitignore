@@ -1,0 +1,11 @@
+# Xcode 生成工程与编译产物（由 GitHub Actions 现场生成，不要提交）
+*.xcodeproj/
+build/
+DerivedData/
+*.xcuserdatad/
+.DS_Store
+
+# 本地签名相关，含证书/配置，禁止入库
+*.ipa
+*.mobileprovision
+*.p12
