@@ -19,6 +19,22 @@ enum MediaCategory: String, CaseIterable, Identifiable {
     }
 }
 
+enum SortOption: String, CaseIterable, Identifiable {
+    case size = "大小"
+    case date = "日期"
+    case filename = "文件名"
+
+    var id: String { rawValue }
+
+    var symbolName: String {
+        switch self {
+        case .size: return "arrow.up.arrow.down"
+        case .date: return "calendar"
+        case .filename: return "textformat"
+        }
+    }
+}
+
 @MainActor
 final class PhotoLibraryManager: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
 
@@ -49,10 +65,17 @@ final class PhotoLibraryManager: NSObject, ObservableObject, PHPhotoLibraryChang
     }
 
     @Published private(set) var state: LoadState = .idle
+    @Published var sortOption: SortOption = .size
     @Published var descending = true
+    @Published var searchText = ""
+    @Published var minSizeMB = ""
+    @Published var maxSizeMB = ""
 
     private var allItems: [AssetItem] = []
     private var isObserving = false
+
+    /// 1 MB = 1024 × 1024 字节，与 ByteCountFormatter(.file) 的显示口径一致。
+    private static let bytesPerMB = 1_048_576.0
 
     func startObserving() {
         guard !isObserving else { return }
@@ -151,10 +174,6 @@ final class PhotoLibraryManager: NSObject, ObservableObject, PHPhotoLibraryChang
         }
     }
 
-    func resort() {
-        sortItems(limited: PHPhotoLibrary.authorizationStatus(for: .readWrite) == .limited)
-    }
-
     private func sortItems(limited: Bool) {
         let sorted = allItems.sorted {
             descending ? $0.byteSize > $1.byteSize : $0.byteSize < $1.byteSize
@@ -162,9 +181,67 @@ final class PhotoLibraryManager: NSObject, ObservableObject, PHPhotoLibraryChang
         state = .loaded(items: sorted, limited: limited)
     }
 
+    /// 分类 → 文件名搜索 → 大小区间 → 排序，所有筛选统一在这里生效。
     func items(for category: MediaCategory) -> [AssetItem] {
         guard case .loaded(let items, _) = state else { return [] }
-        return items.filter { $0.category == category }
+
+        var result = items.filter { $0.category == category }
+
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !query.isEmpty {
+            result = result.filter { $0.filename.lowercased().contains(query) }
+        }
+
+        // 空串/非法输入经 Double() 得到 nil，表示该侧不设限。
+        let minBytes = Double(minSizeMB).flatMap { $0 >= 0 ? $0 * Self.bytesPerMB : nil }
+        let maxBytes = Double(maxSizeMB).flatMap { $0 >= 0 ? $0 * Self.bytesPerMB : nil }
+        if let minBytes {
+            result = result.filter { Double($0.byteSize) >= minBytes }
+        }
+        if let maxBytes {
+            result = result.filter { Double($0.byteSize) <= maxBytes }
+        }
+
+        switch sortOption {
+        case .size:
+            result.sort { descending ? $0.byteSize > $1.byteSize : $0.byteSize < $1.byteSize }
+        case .date:
+            result.sort { a, b in
+                switch (a.creationDate, b.creationDate) {
+                case let (d1?, d2?):
+                    return descending ? d1 > d2 : d1 < d2
+                case (_?, nil):
+                    return true
+                case (nil, _?):
+                    return false
+                default:
+                    return false
+                }
+            }
+        case .filename:
+            result.sort { a, b in
+                let order = a.filename.localizedCaseInsensitiveCompare(b.filename)
+                return descending ? order == .orderedDescending : order == .orderedAscending
+            }
+        }
+
+        return result
+    }
+
+    var hasActiveFilters: Bool {
+        !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !minSizeMB.isEmpty
+            || !maxSizeMB.isEmpty
+    }
+
+    var hasSizeFilter: Bool {
+        !minSizeMB.isEmpty || !maxSizeMB.isEmpty
+    }
+
+    func clearFilters() {
+        searchText = ""
+        minSizeMB = ""
+        maxSizeMB = ""
     }
 
     func delete(items: [AssetItem]) async throws {

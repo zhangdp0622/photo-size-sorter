@@ -29,6 +29,7 @@ struct CategoryListView: View {
     @State private var isSelecting = false
     @State private var selectedIDs: Set<String> = []
     @State private var showingDeleteConfirm = false
+    @State private var showingSizeFilter = false
     @State private var detailItem: PhotoLibraryManager.AssetItem?
     @State private var deleteErrorMessage: String?
 
@@ -44,6 +45,7 @@ struct CategoryListView: View {
         content
             .navigationTitle(category.rawValue)
             .navigationBarTitleDisplayMode(.inline)
+            .searchable(text: $library.searchText, prompt: "搜索文件名")
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
                     Button(isSelecting ? "取消" : "选择") {
@@ -63,15 +65,33 @@ struct CategoryListView: View {
                         .disabled(selectedIDs.isEmpty)
                         .accessibilityLabel("删除已选")
                     } else {
-                        Button {
-                            library.descending.toggle()
-                            library.resort()
-                            selectedIDs.removeAll()
-                        } label: {
-                            Label(
-                                library.descending ? "从大到小" : "从小到大",
-                                systemImage: library.descending ? "arrow.down.circle" : "arrow.up.circle"
-                            )
+                        HStack(spacing: 14) {
+                            Button {
+                                showingSizeFilter = true
+                            } label: {
+                                Image(systemName: library.hasSizeFilter ? "line.horizontal.3.decrease.circle.fill" : "line.horizontal.3.decrease.circle")
+                            }
+                            .accessibilityLabel("大小区间筛选")
+
+                            Menu {
+                                Picker("排序依据", selection: $library.sortOption) {
+                                    ForEach(SortOption.allCases) { option in
+                                        Label(option.rawValue, systemImage: option.symbolName).tag(option)
+                                    }
+                                }
+                                Divider()
+                                Button {
+                                    library.descending.toggle()
+                                } label: {
+                                    Label(
+                                        library.descending ? "降序" : "升序",
+                                        systemImage: library.descending ? "arrow.down" : "arrow.up"
+                                    )
+                                }
+                            } label: {
+                                Image(systemName: "arrow.up.arrow.down")
+                            }
+                            .accessibilityLabel("排序方式：\(library.sortOption.rawValue)，\(library.descending ? "降序" : "升序")")
                         }
                         .disabled(!isLoaded)
                     }
@@ -79,6 +99,9 @@ struct CategoryListView: View {
             }
             .sheet(item: $detailItem) { item in
                 AssetDetailView(item: item, library: library)
+            }
+            .sheet(isPresented: $showingSizeFilter) {
+                SizeFilterView(library: library)
             }
             .confirmationDialog(
                 "删除 \(selectedItems.count) 项？",
@@ -154,7 +177,12 @@ struct CategoryListView: View {
                         }
                     }
                 } header: {
-                    Text("共 \(items.count) 项")
+                    HStack {
+                        Text("共 \(items.count) 项")
+                        Spacer()
+                        Text(sortSummary)
+                            .font(.caption)
+                    }
                 } footer: {
                     let total = items.reduce(Int64(0)) { $0 + $1.byteSize }
                     Text("合计 \(ByteCountFormatter.string(fromByteCount: total, countStyle: .file))")
@@ -163,11 +191,21 @@ struct CategoryListView: View {
             .listStyle(.insetGrouped)
             .overlay {
                 if items.isEmpty {
-                    StatusView(
-                        systemImage: category.symbolName,
-                        title: "没有\(category.rawValue)",
-                        message: "允许访问相册后，这里会按体积列出\(category.rawValue)。"
-                    )
+                    if library.hasActiveFilters {
+                        StatusView(
+                            systemImage: "magnifyingglass",
+                            title: "没有符合条件的结果",
+                            message: "试试放宽文件名或大小区间条件。",
+                            actionTitle: "清除筛选",
+                            action: { library.clearFilters() }
+                        )
+                    } else {
+                        StatusView(
+                            systemImage: category.symbolName,
+                            title: "没有\(category.rawValue)",
+                            message: "允许访问相册后，这里会按体积列出\(category.rawValue)。"
+                        )
+                    }
                 }
             }
         }
@@ -176,6 +214,15 @@ struct CategoryListView: View {
     private var isLoaded: Bool {
         if case .loaded = library.state { return true }
         return false
+    }
+
+    private var sortSummary: String {
+        let direction = library.descending ? "降序" : "升序"
+        switch library.sortOption {
+        case .size: return "按大小 · \(direction)"
+        case .date: return "按日期 · \(direction)"
+        case .filename: return "按文件名 · \(direction)"
+        }
     }
 
     private func toggle(_ item: PhotoLibraryManager.AssetItem) {
@@ -284,6 +331,93 @@ private struct AssetRow: View {
         }
         .onDisappear {
             loader.cancelAll()
+        }
+    }
+}
+
+private struct SizeFilterView: View {
+    @ObservedObject var library: PhotoLibraryManager
+    @Environment(\.dismiss) private var dismiss
+
+    private struct Preset: Identifiable {
+        let title: String
+        let min: String
+        let max: String
+        var id: String { title }
+    }
+
+    private let presets: [Preset] = [
+        Preset(title: "不限", min: "", max: ""),
+        Preset(title: "小于 10 MB", min: "", max: "10"),
+        Preset(title: "10 ~ 100 MB", min: "10", max: "100"),
+        Preset(title: "100 ~ 500 MB", min: "100", max: "500"),
+        Preset(title: "大于 500 MB", min: "500", max: "")
+    ]
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    HStack(spacing: 12) {
+                        TextField("最小", text: $library.minSizeMB)
+                            .keyboardType(.decimalPad)
+                            .textFieldStyle(.roundedBorder)
+                        Text("~")
+                            .foregroundStyle(.secondary)
+                        TextField("最大", text: $library.maxSizeMB)
+                            .keyboardType(.decimalPad)
+                            .textFieldStyle(.roundedBorder)
+                    }
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel("大小区间，单位 MB")
+                    Text("单位 MB，留空表示不设限。1 MB = 1024 × 1024 字节，与列表显示一致。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } header: {
+                    Text("自定义区间")
+                }
+
+                Section {
+                    ForEach(presets) { preset in
+                        Button {
+                            library.minSizeMB = preset.min
+                            library.maxSizeMB = preset.max
+                        } label: {
+                            HStack {
+                                Text(preset.title)
+                                Spacer()
+                                if library.minSizeMB == preset.min && library.maxSizeMB == preset.max {
+                                    Image(systemName: "checkmark")
+                                        .foregroundStyle(.tint)
+                                }
+                            }
+                        }
+                        .foregroundStyle(.primary)
+                        .accessibilityLabel("大小区间预设：\(preset.title)")
+                    }
+                } header: {
+                    Text("快捷区间")
+                }
+
+                if library.hasSizeFilter {
+                    Section {
+                        Button(role: .destructive) {
+                            library.minSizeMB = ""
+                            library.maxSizeMB = ""
+                        } label: {
+                            Text("清除大小筛选")
+                        }
+                        .accessibilityLabel("清除大小筛选")
+                    }
+                }
+            }
+            .navigationTitle("大小筛选")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
         }
     }
 }
