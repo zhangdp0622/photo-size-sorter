@@ -76,7 +76,7 @@ final class AssetMediaLoader: ObservableObject {
             }
             requests.append(id)
         }
-        if let avAsset {
+        if let avAsset = item {
             playerItem = AVPlayerItem(asset: avAsset)
         }
     }
