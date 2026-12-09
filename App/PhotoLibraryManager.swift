@@ -92,6 +92,9 @@ final class PhotoLibraryManager: NSObject, ObservableObject, PHPhotoLibraryChang
     @Published var searchText = ""
     @Published var minSizeMB = ""
     @Published var maxSizeMB = ""
+    /// 是否显示「原件只在 iCloud、本机未下载」的图片/视频。
+    /// 默认关闭：不勾选时这些内容不会出现在任何分类列表中。
+    @Published var includeCloudItems = false
 
     private var allItems: [AssetItem] = []
     private var isObserving = false
@@ -311,6 +314,11 @@ final class PhotoLibraryManager: NSObject, ObservableObject, PHPhotoLibraryChang
 
         var result = items.filter { $0.category == category }
 
+        // iCloud 占位项默认不显示；只有勾选开关后才进入列表。
+        if !includeCloudItems {
+            result.removeAll { $0.needsDownload }
+        }
+
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if !query.isEmpty {
             result = result.filter { $0.filename.lowercased().contains(query) }
@@ -362,10 +370,22 @@ final class PhotoLibraryManager: NSObject, ObservableObject, PHPhotoLibraryChang
         !minSizeMB.isEmpty || !maxSizeMB.isEmpty
     }
 
+    /// 筛选面板里是否有激活项，用于工具栏图标高亮。
+    var hasFilterPanelActive: Bool {
+        hasActiveFilters || includeCloudItems
+    }
+
+    /// 当前分类中因未开启 iCloud 开关而被隐藏的项数，用于列表页脚提示。
+    func hiddenCloudCount(for category: MediaCategory) -> Int {
+        guard case .loaded(let items, _) = state, !includeCloudItems else { return 0 }
+        return items.filter { $0.category == category && $0.needsDownload }.count
+    }
+
     func clearFilters() {
         searchText = ""
         minSizeMB = ""
         maxSizeMB = ""
+        includeCloudItems = false
     }
 
     func delete(items: [AssetItem]) async throws {

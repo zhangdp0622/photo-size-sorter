@@ -29,7 +29,7 @@ struct CategoryListView: View {
     @State private var isSelecting = false
     @State private var selectedIDs: Set<String> = []
     @State private var showingDeleteConfirm = false
-    @State private var showingSizeFilter = false
+    @State private var showingFilters = false
     @State private var detailIndex: Int?
     @State private var deleteErrorMessage: String?
 
@@ -83,11 +83,11 @@ struct CategoryListView: View {
                             .accessibilityLabel("同步最新相册")
 
                             Button {
-                                showingSizeFilter = true
+                                showingFilters = true
                             } label: {
-                                Image(systemName: library.hasSizeFilter ? "line.horizontal.3.decrease.circle.fill" : "line.horizontal.3.decrease.circle")
+                                Image(systemName: library.hasFilterPanelActive ? "line.horizontal.3.decrease.circle.fill" : "line.horizontal.3.decrease.circle")
                             }
-                            .accessibilityLabel("大小区间筛选")
+                            .accessibilityLabel("筛选：大小区间与 iCloud 内容")
 
                             Menu {
                                 Picker("排序依据", selection: $library.sortOption) {
@@ -123,8 +123,8 @@ struct CategoryListView: View {
                     library: library
                 )
             }
-            .sheet(isPresented: $showingSizeFilter) {
-                SizeFilterView(library: library)
+            .sheet(isPresented: $showingFilters) {
+                FilterView(library: library)
             }
             .confirmationDialog(
                 "删除 \(selectedItems.count) 项？",
@@ -208,7 +208,15 @@ struct CategoryListView: View {
                     }
                 } footer: {
                     let total = items.reduce(Int64(0)) { $0 + $1.byteSize }
-                    Text("合计 \(ByteCountFormatter.string(fromByteCount: total, countStyle: .file))")
+                    let hiddenCloud = library.hiddenCloudCount(for: category)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("合计 \(ByteCountFormatter.string(fromByteCount: total, countStyle: .file))")
+                        if hiddenCloud > 0 {
+                            Text("已隐藏 \(hiddenCloud) 项 iCloud 内容（未下载），可在筛选中开启显示")
+                                .font(.caption2)
+                                .foregroundStyle(Color.orange)
+                        }
+                    }
                 }
             }
             .listStyle(.insetGrouped)
@@ -226,7 +234,9 @@ struct CategoryListView: View {
                         StatusView(
                             systemImage: category.symbolName,
                             title: "没有\(category.rawValue)",
-                            message: "允许访问相册后，这里会按体积列出\(category.rawValue)。"
+                            message: library.hiddenCloudCount(for: category) > 0
+                                ? "该分类的内容都在 iCloud 上。打开筛选，勾选「显示 iCloud 上的图片/视频」即可查看。"
+                                : "允许访问相册后，这里会按体积列出\(category.rawValue)。"
                         )
                     }
                 }
@@ -364,7 +374,7 @@ private struct AssetRow: View {
     }
 }
 
-private struct SizeFilterView: View {
+private struct FilterView: View {
     @ObservedObject var library: PhotoLibraryManager
     @Environment(\.dismiss) private var dismiss
 
@@ -428,6 +438,20 @@ private struct SizeFilterView: View {
                     Text("快捷区间")
                 }
 
+                Section {
+                    Toggle(isOn: $library.includeCloudItems) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("显示 iCloud 上的图片/视频")
+                            Text("默认关闭：原件只在 iCloud、本机未下载的项目不会出现在列表中。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .accessibilityLabel("显示 iCloud 上的图片和视频")
+                } header: {
+                    Text("iCloud 内容")
+                }
+
                 if library.hasSizeFilter {
                     Section {
                         Button(role: .destructive) {
@@ -440,7 +464,7 @@ private struct SizeFilterView: View {
                     }
                 }
             }
-            .navigationTitle("大小筛选")
+            .navigationTitle("筛选")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
