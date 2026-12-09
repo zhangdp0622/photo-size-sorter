@@ -30,7 +30,7 @@ struct CategoryListView: View {
     @State private var selectedIDs: Set<String> = []
     @State private var showingDeleteConfirm = false
     @State private var showingSizeFilter = false
-    @State private var detailItem: PhotoLibraryManager.AssetItem?
+    @State private var detailIndex: Int?
     @State private var deleteErrorMessage: String?
 
     private var items: [PhotoLibraryManager.AssetItem] {
@@ -66,6 +66,22 @@ struct CategoryListView: View {
                         .accessibilityLabel("删除已选")
                     } else {
                         HStack(spacing: 14) {
+                            // 需求 4：手动同步最新相册
+                            Button {
+                                Task { await library.syncNow() }
+                            } label: {
+                                Image(systemName: "arrow.triangle.2.circlepath")
+                                    .rotationEffect(.degrees(library.isRefreshing ? 360 : 0))
+                                    .animation(
+                                        library.isRefreshing
+                                            ? .linear(duration: 1).repeatForever(autoreverses: false)
+                                            : .default,
+                                        value: library.isRefreshing
+                                    )
+                            }
+                            .disabled(library.isRefreshing)
+                            .accessibilityLabel("同步最新相册")
+
                             Button {
                                 showingSizeFilter = true
                             } label: {
@@ -97,8 +113,15 @@ struct CategoryListView: View {
                     }
                 }
             }
-            .sheet(item: $detailItem) { item in
-                AssetDetailView(item: item, library: library)
+            .sheet(isPresented: Binding(
+                get: { detailIndex != nil },
+                set: { if !$0 { detailIndex = nil } }
+            )) {
+                AssetDetailView(
+                    items: items,
+                    initialIndex: detailIndex ?? 0,
+                    library: library
+                )
             }
             .sheet(isPresented: $showingSizeFilter) {
                 SizeFilterView(library: library)
@@ -172,7 +195,7 @@ struct CategoryListView: View {
                             if isSelecting {
                                 toggle(item)
                             } else {
-                                detailItem = item
+                                detailIndex = items.firstIndex(where: { $0.id == item.id })
                             }
                         }
                     }
@@ -309,6 +332,12 @@ private struct AssetRow: View {
                 HStack(spacing: 8) {
                     Text(item.category.rawValue)
                     Text(item.formattedSize)
+                    // 需求 3：原件只在 iCloud，本机是占位图
+                    if item.needsDownload {
+                        Image(systemName: "icloud.and.arrow.down")
+                            .foregroundStyle(Color.orange)
+                            .accessibilityLabel("需下载")
+                    }
                 }
                 .font(.caption)
                 .foregroundStyle(.secondary)

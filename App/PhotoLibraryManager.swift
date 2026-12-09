@@ -35,6 +35,23 @@ enum SortOption: String, CaseIterable, Identifiable {
     }
 }
 
+// MARK: - 缓存模型（只存元数据，PHAsset 无法序列化，按 id 重新获取）
+
+private struct AssetCacheEntry: Codable {
+    let id: String
+    let filename: String
+    let byteSize: Int64
+    let category: String
+    let creationDate: Date?
+    let needsDownload: Bool
+}
+
+private struct AssetCache: Codable {
+    let version: Int
+    let savedAt: Date
+    let entries: [AssetCacheEntry]
+}
+
 @MainActor
 final class PhotoLibraryManager: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
 
@@ -54,6 +71,8 @@ final class PhotoLibraryManager: NSObject, ObservableObject, PHPhotoLibraryChang
         let category: MediaCategory
         let creationDate: Date?
         let asset: PHAsset
+        /// true = 原件只在 iCloud，本机是占位图，打开时需要下载
+        let needsDownload: Bool
 
         var formattedSize: String {
             ByteCountFormatter.string(fromByteCount: byteSize, countStyle: .file)
@@ -61,10 +80,13 @@ final class PhotoLibraryManager: NSObject, ObservableObject, PHPhotoLibraryChang
 
         static func == (lhs: AssetItem, rhs: AssetItem) -> Bool {
             lhs.id == rhs.id && lhs.byteSize == rhs.byteSize
+                && lhs.needsDownload == rhs.needsDownload
         }
     }
 
     @Published private(set) var state: LoadState = .idle
+    @Published private(set) var isRefreshing = false
+    @Published private(set) var lastSyncDate: Date?
     @Published var sortOption: SortOption = .size
     @Published var descending = true
     @Published var searchText = ""
@@ -76,6 +98,9 @@ final class PhotoLibraryManager: NSObject, ObservableObject, PHPhotoLibraryChang
 
     /// 1 MB = 1024 × 1024 字节，与 ByteCountFormatter(.file) 的显示口径一致。
     private static let bytesPerMB = 1_048_576.0
+    private static let cacheVersion = 1
+
+    // MARK: - 生命周期
 
     func startObserving() {
         guard !isObserving else { return }
@@ -111,9 +136,28 @@ final class PhotoLibraryManager: NSObject, ObservableObject, PHPhotoLibraryChang
         }
     }
 
-    func load(limited: Bool? = nil) async {
+    /// 冷启动：先恢复缓存实现秒开，随后后台静默刷新。
+    /// - Parameters:
+    ///   - limited: 是否有限访问
+    ///   - useCache: 是否先用缓存填充界面
+    func load(limited: Bool? = nil, useCache: Bool = true) async {
         let isLimited = limited ?? (PHPhotoLibrary.authorizationStatus(for: .readWrite) == .limited)
-        state = .loading
+        let restored = useCache && restoreFromCache(limited: isLimited)
+        if !restored {
+            state = .loading
+        }
+        await performFullScan(limited: isLimited)
+    }
+
+    /// 用户点「同步」时调用：强制重新扫描（仍会先用缓存保持界面不空）。
+    func syncNow() async {
+        await load(limited: nil, useCache: true)
+    }
+
+    /// 真正遍历相册的耗时操作。
+    private func performFullScan(limited: Bool) async {
+        isRefreshing = true
+        defer { isRefreshing = false }
 
         let options = PHFetchOptions()
         options.includeAssetSourceTypes = [.typeUserLibrary, .typeCloudShared]
@@ -128,12 +172,19 @@ final class PhotoLibraryManager: NSObject, ObservableObject, PHPhotoLibraryChang
 
             // 主资源取最大的一份；Live Photo 叠加配对视频/音频，避免重复计数。
             let primaryTypes: [PHAssetResourceType] = [.photo, .video, .fullSizePhoto, .fullSizeVideo]
-            let primarySize = resources.filter { primaryTypes.contains($0.type) }
+            let primaryResources = resources.filter { primaryTypes.contains($0.type) }
+            let primarySize = primaryResources
                 .map(Self.resourceByteSize)
                 .max() ?? 0
             let pairedSize = resources.filter { $0.type == .pairedVideo || $0.type == .audio }
                 .reduce(Int64(0)) { $0 + Self.resourceByteSize($1) }
             let size = primarySize + pairedSize
+
+            // locallyAvailable 是非公开 KVC，运行时用 value(forKey:) 读取；取不到时按本机可用处理。
+            let needsDownload = primaryResources.contains { resource in
+                guard let flag = resource.value(forKey: "locallyAvailable") as? NSNumber else { return false }
+                return !flag.boolValue
+            }
 
             let category = Self.categorize(asset: asset, resources: resources)
 
@@ -144,14 +195,87 @@ final class PhotoLibraryManager: NSObject, ObservableObject, PHPhotoLibraryChang
                     byteSize: size,
                     category: category,
                     creationDate: asset.creationDate,
-                    asset: asset
+                    asset: asset,
+                    needsDownload: needsDownload
                 )
             )
         }
 
         allItems = items
-        sortItems(limited: isLimited)
+        lastSyncDate = Date()
+        saveCache(items)
+        sortItems(limited: limited)
     }
+
+    // MARK: - 缓存读写
+
+    private static var cacheFileURL: URL? {
+        guard let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else {
+            return nil
+        }
+        return dir.appendingPathComponent("photosorter-metadata-v1.json")
+    }
+
+    private func saveCache(_ items: [AssetItem]) {
+        guard let url = Self.cacheFileURL else { return }
+        let entries = items.map {
+            AssetCacheEntry(
+                id: $0.id,
+                filename: $0.filename,
+                byteSize: $0.byteSize,
+                category: $0.category.rawValue,
+                creationDate: $0.creationDate,
+                needsDownload: $0.needsDownload
+            )
+        }
+        let cache = AssetCache(version: Self.cacheVersion, savedAt: Date(), entries: entries)
+        guard let data = try? JSONEncoder().encode(cache) else { return }
+        try? data.write(to: url, options: .atomic)
+    }
+
+    private func loadCache() -> AssetCache? {
+        guard let url = Self.cacheFileURL,
+              let data = try? Data(contentsOf: url),
+              let cache = try? JSONDecoder().decode(AssetCache.self, from: data),
+              cache.version == Self.cacheVersion
+        else { return nil }
+        return cache
+    }
+
+    /// 用缓存的 id 批量取回 PHAsset（这一步很快），元数据直接用缓存值。
+    private func restoreFromCache(limited: Bool) -> Bool {
+        guard let cache = loadCache(), !cache.entries.isEmpty else { return false }
+
+        let identifiers = cache.entries.map { $0.id }
+        let fetchResult = PHAsset.fetchAssets(withLocalIdentifiers: identifiers, options: nil)
+        var assetMap: [String: PHAsset] = [:]
+        fetchResult.enumerateObjects { asset, _, _ in
+            assetMap[asset.localIdentifier] = asset
+        }
+
+        let items = cache.entries.compactMap { entry -> AssetItem? in
+            guard let asset = assetMap[entry.id],
+                  let category = MediaCategory(rawValue: entry.category)
+            else { return nil }
+            return AssetItem(
+                id: entry.id,
+                filename: entry.filename,
+                byteSize: entry.byteSize,
+                category: category,
+                creationDate: entry.creationDate,
+                asset: asset,
+                needsDownload: entry.needsDownload
+            )
+        }
+
+        guard !items.isEmpty else { return false }
+        allItems = items
+        lastSyncDate = cache.savedAt
+        sortItems(limited: limited)
+        return true
+    }
+
+    // MARK: - 分类与排序
 
     /// 相册里的 GIF 存成 image 类型，靠资源 UTI / 文件名后缀识别。
     /// 实况动图同样是 image + .photoLive，需要放在 GIF 之前判断。
