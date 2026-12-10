@@ -24,6 +24,8 @@
 	<true/>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>仅用于读取本机照片和视频的文件大小并排序，不会上传任何内容。</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>用于在手机与车机之间建立局域网投屏服务，仅在本地网络内传输，不访问互联网。</string>
 	<key>UILaunchScreen</key>
 	<dict/>
 	<key>UIRequiredDeviceCapabilities</key>

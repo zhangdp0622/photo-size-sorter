@@ -415,6 +415,12 @@ final class PhotoLibraryManager: NSObject, ObservableObject, PHPhotoLibraryChang
         return result
     }
 
+    /// 投屏网页用的完整列表（不受分类/搜索/大小/iCloud 开关影响）。
+    func castItems() -> [AssetItem] {
+        guard case .loaded(let items, _) = state else { return [] }
+        return items
+    }
+
     var hasActiveFilters: Bool {
         !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || !minSizeMB.isEmpty

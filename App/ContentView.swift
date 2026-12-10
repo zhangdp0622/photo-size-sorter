@@ -3,12 +3,19 @@ import UIKit
 
 struct ContentView: View {
     @StateObject private var library = PhotoLibraryManager()
+    @StateObject private var castServer = MediaCastServer()
+    @StateObject private var dlna = DLNAController()
 
     var body: some View {
         TabView {
             ForEach(MediaCategory.allCases) { category in
                 NavigationStack {
-                    CategoryListView(category: category, library: library)
+                    CategoryListView(
+                        category: category,
+                        library: library,
+                        castServer: castServer,
+                        dlna: dlna
+                    )
                 }
                 .tabItem {
                     Label(category.rawValue, systemImage: category.symbolName)
@@ -16,6 +23,10 @@ struct ContentView: View {
             }
         }
         .task {
+            // 投屏网页展示完整列表，不受某个分类页的筛选影响。
+            castServer.configure { [weak library] in
+                library?.castItems() ?? []
+            }
             library.startObserving()
             await library.requestAccessIfNeeded()
         }
@@ -25,11 +36,14 @@ struct ContentView: View {
 struct CategoryListView: View {
     let category: MediaCategory
     @ObservedObject var library: PhotoLibraryManager
+    @ObservedObject var castServer: MediaCastServer
+    @ObservedObject var dlna: DLNAController
 
     @State private var isSelecting = false
     @State private var selectedIDs: Set<String> = []
     @State private var showingDeleteConfirm = false
     @State private var showingFilters = false
+    @State private var showingCast = false
     @State private var detailIndex: Int?
     @State private var deleteErrorMessage: String?
 
@@ -108,6 +122,15 @@ struct CategoryListView: View {
                                 Image(systemName: "arrow.up.arrow.down")
                             }
                             .accessibilityLabel("排序方式：\(library.sortOption.rawValue)，\(library.descending ? "降序" : "升序")")
+
+                            // 局域网投屏：车机浏览器打开手机地址即可浏览/播放。
+                            Button {
+                                showingCast = true
+                            } label: {
+                                Image(systemName: castServer.isRunning ? "airplayvideo" : "airplayvideo")
+                                    .foregroundStyle(castServer.isRunning ? Color.accentColor : Color.primary)
+                            }
+                            .accessibilityLabel(castServer.isRunning ? "投屏服务运行中，点此管理" : "投屏到车机")
                         }
                         .disabled(!isLoaded)
                     }
@@ -125,6 +148,13 @@ struct CategoryListView: View {
             }
             .sheet(isPresented: $showingFilters) {
                 FilterView(library: library)
+            }
+            .sheet(isPresented: $showingCast) {
+                CastView(
+                    server: castServer,
+                    dlna: dlna,
+                    library: library
+                )
             }
             .confirmationDialog(
                 "删除 \(selectedItems.count) 项？",
@@ -490,6 +520,274 @@ private struct FilterView: View {
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("完成") { dismiss() }
+                }
+            }
+        }
+    }
+}
+
+private struct CastView: View {
+    @ObservedObject var server: MediaCastServer
+    @ObservedObject var dlna: DLNAController
+    @ObservedObject var library: PhotoLibraryManager
+    @Environment(\.dismiss) private var dismiss
+    @State private var showingCopied = false
+    @State private var showingContentPicker = false
+    @State private var selectedDevice: DLNADevice?
+
+    private var castableItems: [PhotoLibraryManager.AssetItem] {
+        library.castItems()
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                // MARK: 方式一：DLNA 推送（车机原生播放器）
+                Section {
+                    if dlna.isSearching {
+                        HStack {
+                            ProgressView()
+                            Text("正在搜索车机…")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
+                    } else if dlna.devices.isEmpty {
+                        Button {
+                            dlna.discover()
+                        } label: {
+                            Label("搜索 DLNA 车机", systemImage: "wave.3.right")
+                        }
+                        .accessibilityLabel("搜索 DLNA 车机")
+                    } else {
+                        ForEach(dlna.devices) { device in
+                            Button {
+                                // 推送依赖本地 HTTP 服务提供媒体地址，未开则自动开启。
+                                if !server.isRunning { server.start() }
+                                selectedDevice = device
+                                showingContentPicker = true
+                            } label: {
+                                HStack {
+                                    Image(systemName: "tv")
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(device.name)
+                                        Text("点击选择要播放的内容")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption)
+                                        .foregroundStyle(.tertiary)
+                                }
+                            }
+                            .foregroundStyle(.primary)
+                            .accessibilityLabel("投屏到 \(device.name)")
+                        }
+                        Button {
+                            dlna.discover()
+                        } label: {
+                            Label("重新搜索", systemImage: "arrow.triangle.2.circlepath")
+                        }
+                        .accessibilityLabel("重新搜索 DLNA 车机")
+                    }
+
+                    if let status = dlna.statusMessage {
+                        Text(status)
+                            .font(.caption)
+                            .foregroundStyle(.green)
+                    }
+                    if let error = dlna.errorMessage {
+                        Text(error)
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+                } header: {
+                    Text("DLNA 推送（车机原生播放，推荐）")
+                } footer: {
+                    Text("需先开启本机投屏服务（见下），车机与手机在同一 WiFi/热点，且车机已打开 DLNA/投屏接收。")
+                }
+
+                // MARK: 方式二：浏览器访问
+                Section {
+                    Toggle(isOn: Binding(
+                        get: { server.isRunning },
+                        set: { on in
+                            if on {
+                                server.start()
+                            } else {
+                                server.stop()
+                            }
+                        }
+                    )) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("开启投屏服务")
+                            Text("开启后车机可通过浏览器访问本机，仅在同一 WiFi / 热点下可用。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .accessibilityLabel("开启或关闭投屏服务")
+                } header: {
+                    Text("服务")
+                }
+
+                if server.isRunning {
+                    Section {
+                        if let address = server.address {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text("在车机浏览器输入以下地址")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Text(address)
+                                    .font(.body.weight(.semibold))
+                                    .textSelection(.enabled)
+                                Button {
+                                    UIPasteboard.general.string = address
+                                    showingCopied = true
+                                } label: {
+                                    Label("复制地址", systemImage: "doc.on.doc")
+                                }
+                                .accessibilityLabel("复制投屏地址")
+                            }
+                        }
+                        if let error = server.errorMessage {
+                            Text(error)
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                        }
+                    } header: {
+                        Text("访问地址")
+                    }
+                }
+
+                Section {
+                    Text("1. 手机开启个人热点，或让手机与车机连同一个 WiFi。")
+                    Text("2. 打开车机自带浏览器，输入上面的地址。")
+                    Text("3. 网页里点图片看大图，点视频可播放并拖动进度。")
+                    Text("投屏期间请保持本 App 在前台；切到后台系统可能暂停服务，视频格式以原片为准，个别车机浏览器可能不支持 HEVC。")
+                        .foregroundStyle(.secondary)
+                } header: {
+                    Text("使用方法")
+                }
+            }
+            .navigationTitle("投屏到车机")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
+            .alert("已复制", isPresented: $showingCopied) {
+                Button("好", role: .cancel) {}
+            } message: {
+                Text("地址已复制到剪贴板，可在车机浏览器中粘贴。")
+            }
+            .sheet(isPresented: $showingContentPicker) {
+                if let device = selectedDevice {
+                    DLNAContentPicker(
+                        device: device,
+                        items: castableItems,
+                        baseAddress: server.address,
+                        dlna: dlna
+                    )
+                }
+            }
+        }
+    }
+}
+
+/// 选择要推送到车机的图片/视频。点选即推送，用本地 HTTP 地址作为媒体源。
+private struct DLNAContentPicker: View {
+    let device: DLNADevice
+    let items: [PhotoLibraryManager.AssetItem]
+    let baseAddress: String?
+    @ObservedObject var dlna: DLNAController
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var searchText = ""
+
+    private var filtered: [PhotoLibraryManager.AssetItem] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let source = query.isEmpty ? items : items.filter { $0.filename.lowercased().contains(query) }
+        // 只保留有本地 HTTP 服务支撑的图片/视频；iCloud 未下载的推过去车机也拉不到。
+        return source.filter { !$0.needsDownload && ($0.category == .video || $0.category == .image || $0.category == .gif) }
+    }
+
+    private func cast(_ item: PhotoLibraryManager.AssetItem) {
+        guard let base = baseAddress,
+              let encoded = item.id.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+              let mediaURL = URL(string: "\(base)/media?id=\(encoded)")
+        else {
+            dlna.reportError("无法生成媒体地址，请先开启本机投屏服务。")
+            return
+        }
+        // DIDL 的 mime/class 必须与 /media 实际返回对齐，否则严格 DMR 会拒绝播放。
+        let mime: String
+        let itemClass: String
+        switch item.category {
+        case .video:
+            mime = "video/mp4"
+            itemClass = "object.item.videoItem"
+        case .gif:
+            mime = "image/gif"
+            itemClass = "object.item.imageItem"
+        case .image, .livePhoto:
+            mime = "image/jpeg"
+            itemClass = "object.item.imageItem"
+        }
+        Task {
+            await dlna.cast(
+                device: device,
+                mediaURL: mediaURL,
+                title: item.filename,
+                mime: mime,
+                itemClass: itemClass
+            )
+        }
+        dismiss()
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if let error = dlna.errorMessage {
+                    Section {
+                        Text(error).font(.caption).foregroundStyle(.orange)
+                    }
+                }
+                Section {
+                    ForEach(filtered) { item in
+                        Button {
+                            cast(item)
+                        } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: item.category == .video ? "video" : "photo")
+                                    .foregroundStyle(Color.accentColor)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(item.filename).lineLimit(1)
+                                    Text("\(item.category.rawValue) · \(item.formattedSize)")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Image(systemName: "airplayvideo")
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .foregroundStyle(.primary)
+                        .accessibilityLabel("推送 \(item.filename) 到 \(device.name)")
+                    }
+                } header: {
+                    Text("推送到 \(device.name) · \(filtered.count) 项")
+                }
+            }
+            .listStyle(.insetGrouped)
+            .searchable(text: $searchText, prompt: "搜索文件名")
+            .navigationTitle("选择内容")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }
                 }
             }
         }
