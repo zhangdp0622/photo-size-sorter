@@ -294,7 +294,7 @@ final class AssetMediaLoader: ObservableObject {
     }
 
     private static func frameDuration(source: CGImageSource, index: Int) -> TimeInterval {
-        guard let properties = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? NSDictionary,
+        guard let properties = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as NSDictionary?,
               let gif = properties[kCGImagePropertyGIFDictionary] as? NSDictionary
         else { return 0.1 }
 

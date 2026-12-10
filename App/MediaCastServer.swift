@@ -255,22 +255,24 @@ final class MediaCastServer: ObservableObject {
 
         if FileManager.default.fileExists(atPath: fileURL.path) { return fileURL }
 
-        // 显式标注 CheckedContinuation<Void, Error>：闭包里同时出现 resume() 与 resume(throwing:)，
-        // Xcode 16.4 无法从无参 resume() 推断泛型 T，会导致本行及下面 requestData 的连锁编译错误。
+        // iOS SDK 中「写文件」的 API 是 writeData(for:toFile:options:completionHandler:)，
+        // 不存在 requestData(...toFile:...)；后者只有 dataReceivedHandler 版本，参数标签不匹配会编译失败。
+        // 显式标注 CheckedContinuation<Void, Error>，避免闭包内 resume()/resume(throwing:) 泛型推断失败。
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             let options = PHAssetResourceRequestOptions()
             options.isNetworkAccessAllowed = true
-            PHAssetResourceManager.default().requestData(
+            PHAssetResourceManager.default().writeData(
                 for: videoResource,
+                toFile: fileURL,
                 options: options,
-                toFile: fileURL
-            ) { error in
-                if let error {
-                    continuation.resume(throwing: error)
-                } else {
-                    continuation.resume(returning: ())
+                completionHandler: { error in
+                    if let error {
+                        continuation.resume(throwing: error)
+                    } else {
+                        continuation.resume(returning: ())
+                    }
                 }
-            }
+            )
         }
         return fileURL
     }
