@@ -255,7 +255,9 @@ final class MediaCastServer: ObservableObject {
 
         if FileManager.default.fileExists(atPath: fileURL.path) { return fileURL }
 
-        try await withCheckedThrowingContinuation { continuation in
+        // 显式标注 CheckedContinuation<Void, Error>：闭包里同时出现 resume() 与 resume(throwing:)，
+        // Xcode 16.4 无法从无参 resume() 推断泛型 T，会导致本行及下面 requestData 的连锁编译错误。
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             let options = PHAssetResourceRequestOptions()
             options.isNetworkAccessAllowed = true
             PHAssetResourceManager.default().requestData(
@@ -266,7 +268,7 @@ final class MediaCastServer: ObservableObject {
                 if let error {
                     continuation.resume(throwing: error)
                 } else {
-                    continuation.resume()
+                    continuation.resume(returning: ())
                 }
             }
         }

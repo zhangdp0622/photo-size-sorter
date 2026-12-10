@@ -417,7 +417,7 @@ private struct AssetRow: View {
         .accessibilityElement(children: .combine)
         .accessibilityLabel("\(item.filename)，\(item.category.rawValue)，\(item.formattedSize)")
         .task {
-            await loader.loadThumbnail(asset: item.asset, size: CGSize(width: 156, height: 156))
+            loader.loadThumbnail(asset: item.asset, size: CGSize(width: 156, height: 156))
         }
         .onDisappear {
             loader.cancelAll()
