@@ -1,4 +1,5 @@
 import Foundation
+import Network
 
 #if canImport(Darwin)
 import Darwin
@@ -39,15 +40,23 @@ final class DLNAController: ObservableObject {
         isSearching = true
         errorMessage = nil
         devices = []
+        statusMessage = "正在检查本地网络权限…"
 
         searchTask = Task { [weak self] in
             guard let self else { return }
+            // 裸 BSD socket 发 SSDP 不会触发 iOS 的本地网络授权弹窗，
+            // 先用 Network.framework 起临时 NWListener 主动触发授权，避免组播被系统静默丢弃。
+            await Self.primeLocalNetworkPermission()
+            guard !Task.isCancelled else { return }
+            self.statusMessage = "正在搜索车机…"
+
             let locations = await Self.ssdpDiscover()
 
             guard !Task.isCancelled else { return }
             if locations.isEmpty {
                 self.isSearching = false
-                self.errorMessage = "没有找到 DLNA 设备。请确认：手机与车机在同一 WiFi/热点；车机投屏/DLNA 功能已开启。"
+                self.statusMessage = nil
+                self.errorMessage = "没有找到车机。请确认：① 系统弹出「本地网络」授权时点了「允许」（可到 设置-隐私与安全性-本地网络 检查）；② 手机与车机连的是同一个 WiFi；③ 车机的投屏/DLNA 接收已开启。首次授权后请再点一次搜索。"
                 return
             }
 
@@ -64,8 +73,9 @@ final class DLNAController: ObservableObject {
             guard !Task.isCancelled else { return }
             self.devices = found
             self.isSearching = false
+            self.statusMessage = nil
             if found.isEmpty {
-                self.errorMessage = "发现了设备，但没有一个支持 AVTransport 播放控制。这台车机可能只能接收推送、不能被 App 主动控制。"
+                self.errorMessage = "发现了车机，但没有一个支持 AVTransport 播放控制。这台车机可能只能接收推送、不能被 App 主动控制。"
             }
         }
     }
@@ -113,7 +123,7 @@ final class DLNAController: ObservableObject {
     // MARK: - SSDP 发现（UDP 组播 M-SEARCH）
 
     /// 在后台线程同步发组播并收集响应，避免阻塞 UI。
-    private nonisolated static func ssdpDiscover(timeout: TimeInterval = 4) async -> [URL] {
+    private nonisolated static func ssdpDiscover(timeout: TimeInterval = 5) async -> [URL] {
         await Task.detached(priority: .utility) {
             var results: [URL] = []
 
@@ -143,34 +153,43 @@ final class DLNAController: ObservableObject {
             }
             guard bindOK == 0 else { return results }
 
-            // 从 WiFi 接口发包：不指定时 iOS 可能走蜂窝，车机收不到。
-            if let wifiIP = localWiFiIP() {
-                var iface = in_addr()
-                if inet_pton(AF_INET, wifiIP, &iface) == 1 {
-                    _ = withUnsafePointer(to: &iface) {
-                        setsockopt(sock, IPPROTO_IP, IP_MULTICAST_IF, $0, socklen_t(MemoryLayout<in_addr>.size))
-                    }
-                }
-            }
-
-            let search = "M-SEARCH * HTTP/1.1\r\n" +
-                         "HOST: 239.255.255.250:1900\r\n" +
-                         "MAN: \"ssdp:discover\"\r\n" +
-                         "MX: 2\r\n" +
-                         "ST: urn:schemas-upnp-org:device:MediaRenderer:1\r\n" +
-                         "\r\n"
-
             var target = sockaddr_in()
             target.sin_family = sa_family_t(AF_INET)
             target.sin_port = in_port_t(1900).bigEndian
             _ = inet_pton(AF_INET, "239.255.255.250", &target.sin_addr)
 
-            // 连发两次，提高发现率。
-            for _ in 0..<2 {
-                _ = search.withCString { cstr in
-                    withUnsafePointer(to: &target) { ptr in
-                        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                            sendto(sock, cstr, strlen(cstr), 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            // 两种 ST 都发：严格 DMR 响应 MediaRenderer，部分车机只对 ssdp:all 应答。
+            let searchTargets = [
+                "urn:schemas-upnp-org:device:MediaRenderer:1",
+                "ssdp:all"
+            ]
+            // 对每个活跃网卡都发一遍：手机可能同时连着车机 WiFi(en0) 与个人热点(bridge100)，
+            // 只选一个接口会漏掉车机所在网段。
+            let interfaces = activeIPv4Addresses()
+
+            for ip in interfaces.isEmpty ? [""] : interfaces {
+                if !ip.isEmpty {
+                    var iface = in_addr()
+                    if inet_pton(AF_INET, ip, &iface) == 1 {
+                        _ = withUnsafePointer(to: &iface) {
+                            setsockopt(sock, IPPROTO_IP, IP_MULTICAST_IF, $0, socklen_t(MemoryLayout<in_addr>.size))
+                        }
+                    }
+                }
+                for st in searchTargets {
+                    let search = "M-SEARCH * HTTP/1.1\r\n" +
+                                 "HOST: 239.255.255.250:1900\r\n" +
+                                 "MAN: \"ssdp:discover\"\r\n" +
+                                 "MX: 2\r\n" +
+                                 "ST: \(st)\r\n" +
+                                 "\r\n"
+                    for _ in 0..<2 {
+                        _ = search.withCString { cstr in
+                            withUnsafePointer(to: &target) { ptr in
+                                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                                    sendto(sock, cstr, strlen(cstr), 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                                }
+                            }
                         }
                     }
                 }
@@ -203,21 +222,17 @@ final class DLNAController: ObservableObject {
         }.value
     }
 
-    /// 取用于发 SSDP 组播的本地 IPv4。
-    /// 优先级与 MediaCastServer.localIPAddress() 保持一致：bridge（个人热点）> en0（WiFi）> 其他 en。
-    private nonisolated static func localWiFiIP() -> String? {
+    /// 列出所有活跃网卡的 IPv4（含车机 WiFi 与个人热点），逐个发组播以覆盖车机网段。
+    private nonisolated static func activeIPv4Addresses() -> [String] {
         var addresses: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&addresses) == 0 else { return nil }
+        guard getifaddrs(&addresses) == 0 else { return [] }
         defer { freeifaddrs(addresses) }
 
-        var bridge: String?
-        var en0: String?
-        var otherEn: String?
+        var result: [String] = []
         var cursor = addresses
         while let current = cursor {
             let iface = current.pointee
             if let addr = iface.ifa_addr, addr.pointee.sa_family == UInt8(AF_INET) {
-                let name = String(cString: iface.ifa_name)
                 var buffer = [CChar](repeating: 0, count: Int(NI_MAXHOST))
                 let ok = getnameinfo(
                     addr, socklen_t(addr.pointee.sa_len),
@@ -226,22 +241,44 @@ final class DLNAController: ObservableObject {
                 )
                 if ok == 0 {
                     let ip = String(cString: buffer)
-                    guard ip != "0.0.0.0", !ip.hasPrefix("127.") else {
-                        cursor = iface.ifa_next
-                        continue
-                    }
-                    if name.hasPrefix("bridge") {
-                        if bridge == nil { bridge = ip }
-                    } else if name == "en0" {
-                        en0 = ip
-                    } else if name.hasPrefix("en") && otherEn == nil {
-                        otherEn = ip
+                    if ip != "0.0.0.0", !ip.hasPrefix("127."), !result.contains(ip) {
+                        result.append(ip)
                     }
                 }
             }
             cursor = iface.ifa_next
         }
-        return bridge ?? en0 ?? otherEn
+        return result
+    }
+
+    /// 主动触发 iOS 本地网络授权弹窗。
+    /// 裸 BSD socket 发组播既不会弹窗、未授权时还会被系统静默丢弃；
+    /// 用 Network.framework 起一个临时 NWListener 才会触发弹窗并拿到权限。
+    private nonisolated static func primeLocalNetworkPermission() async {
+        let parameters = NWParameters.udp
+        parameters.allowLocalEndpointReuse = true
+
+        // ① 起本地监听：部分 iOS 版本监听动作本身即可触发授权检查。
+        let listener = try? NWListener(using: parameters, on: NWEndpoint.Port(integerLiteral: 0))
+        listener?.stateUpdateHandler = { _ in }
+        listener?.start(queue: DispatchQueue.global())
+
+        // ② 主动向本地网段发起 UDP 连接：这是触发「本地网络」弹窗最可靠的方式，
+        //    （裸 BSD socket 不触发弹窗，却受权限管控，未授权时组播被静默丢弃）。
+        var connections: [NWConnection] = []
+        let queue = DispatchQueue.global()
+        for host in ["239.255.255.250", "255.255.255.255"] {
+            let connection = NWConnection(host: NWEndpoint.Host(host), port: 1900, using: parameters)
+            connection.stateUpdateHandler = { _ in }
+            connection.start(queue: queue)
+            connections.append(connection)
+        }
+
+        // 留出时间让系统弹窗、用户点「允许」；权限是 App 级持久的，之后再发 SSDP 即可正常。
+        try? await Task.sleep(nanoseconds: 2_000_000_000)
+
+        connections.forEach { $0.cancel() }
+        listener?.cancel()
     }
 
     // MARK: - 设备描述解析
