@@ -147,6 +147,24 @@ struct CategoryListView: View {
             } message: {
                 Text(deleteErrorMessage ?? "未知错误")
             }
+            .overlay {
+                if library.isDeleting {
+                    ZStack {
+                        Color.black.opacity(0.35).ignoresSafeArea()
+                        VStack(spacing: 12) {
+                            ProgressView()
+                            if let progress = library.deletionProgress {
+                                Text("正在删除 \(progress.done) / \(progress.total) 项…")
+                                    .font(.subheadline)
+                            }
+                        }
+                        .padding(20)
+                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
+                    }
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel("正在删除，请稍候")
+                }
+            }
     }
 
     @ViewBuilder
@@ -269,10 +287,13 @@ struct CategoryListView: View {
     private func deleteSelected() async {
         let targets = selectedItems
         guard !targets.isEmpty else { return }
-        do {
-            try await library.delete(items: targets)
+        // 无论成功失败都退出选择模式，避免删除失败后卡在批量选择状态。
+        defer {
             selectedIDs.removeAll()
             isSelecting = false
+        }
+        do {
+            try await library.delete(items: targets)
         } catch {
             deleteErrorMessage = error.localizedDescription
         }
