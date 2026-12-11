@@ -195,6 +195,30 @@ final class DLNAController: ObservableObject {
                 }
             }
 
+            // 关键补充：手机连的是车机自己开的热点（AP），组播常到不了车机本身。
+            // 直接对同网段每个 IP 发单播 M-SEARCH，网关 .1 优先（车机热点通常就是网关）。
+            for host in unicastTargets(for: interfaces) {
+                var uTarget = sockaddr_in()
+                uTarget.sin_family = sa_family_t(AF_INET)
+                uTarget.sin_port = in_port_t(1900).bigEndian
+                guard inet_pton(AF_INET, host, &uTarget.sin_addr) == 1 else { continue }
+                // HOST 头按 SSDP 规范固定写组播地址，只是传输走单播目标；
+                // 严格 DMR 会校验该头，写成目标 IP 会被丢弃。
+                let search = "M-SEARCH * HTTP/1.1\r\n" +
+                             "HOST: 239.255.255.250:1900\r\n" +
+                             "MAN: \"ssdp:discover\"\r\n" +
+                             "MX: 1\r\n" +
+                             "ST: ssdp:all\r\n" +
+                             "\r\n"
+                _ = search.withCString { cstr in
+                    withUnsafePointer(to: &uTarget) { ptr in
+                        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                            sendto(sock, cstr, strlen(cstr), 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                        }
+                    }
+                }
+            }
+
             let deadline = Date().addingTimeInterval(timeout)
 
             while Date() < deadline {
@@ -251,24 +275,50 @@ final class DLNAController: ObservableObject {
         return result
     }
 
+    /// 生成单播探测目标：对每个活跃网卡扫同网段 1..254。
+    /// 车机热点模式下组播到不了车机本身，单播 M-SEARCH 到车机 IP:1900 是兜底手段。
+    private nonisolated static func unicastTargets(for interfaces: [String]) -> [String] {
+        var targets: [String] = []
+        var seen = Set<String>()
+        // iOS 无公开 API 读网关，按 /24 扫 1..254 即可覆盖（车机热点网关通常是 .1）。
+        for ip in interfaces {
+            let parts = ip.split(separator: ".").compactMap { Int($0) }
+            guard parts.count == 4 else { continue }
+            let prefix = "\(parts[0]).\(parts[1]).\(parts[2])"
+            for last in 1...254 {
+                let candidate = "\(prefix).\(last)"
+                if !seen.contains(candidate) {
+                    seen.insert(candidate)
+                    targets.append(candidate)
+                }
+            }
+        }
+        return targets
+    }
+
     /// 主动触发 iOS 本地网络授权弹窗。
-    /// 裸 BSD socket 发组播既不会弹窗、未授权时还会被系统静默丢弃；
-    /// 用 Network.framework 起一个临时 NWListener 才会触发弹窗并拿到权限。
+    /// 裸 BSD socket 不触发弹窗、未授权时组播被静默丢弃；且连组播/广播地址不算「本地网络访问」也不会弹窗。
+    /// 因此用 Network.framework 监听 + 向真实本地单播地址连接，双管齐下触发系统授权。
     private nonisolated static func primeLocalNetworkPermission() async {
         let parameters = NWParameters.udp
         parameters.allowLocalEndpointReuse = true
+        let queue = DispatchQueue.global()
 
-        // ① 起本地监听：部分 iOS 版本监听动作本身即可触发授权检查。
+        // ① 起本地 UDP 监听：会触发系统本地网络授权检查（与投屏服务的 NWListener 同款）。
         let listener = try? NWListener(using: parameters, on: NWEndpoint.Port(integerLiteral: 0))
         listener?.stateUpdateHandler = { _ in }
-        listener?.start(queue: DispatchQueue.global())
+        listener?.start(queue: queue)
 
-        // ② 主动向本地网段发起 UDP 连接：这是触发「本地网络」弹窗最可靠的方式，
-        //    （裸 BSD socket 不触发弹窗，却受权限管控，未授权时组播被静默丢弃）。
+        // ② 向真实本地单播地址发起连接：连本机 IP 与常见网关 .1，组播/广播地址不算本地网络访问。
         var connections: [NWConnection] = []
-        let queue = DispatchQueue.global()
-        for host in ["239.255.255.250", "255.255.255.255"] {
-            let connection = NWConnection(host: NWEndpoint.Host(host), port: 1900, using: parameters)
+        var probeHosts: [String] = []
+        for ip in activeIPv4Addresses() {
+            probeHosts.append(ip)
+            let parts = ip.split(separator: ".").compactMap { Int($0) }
+            if parts.count == 4 { probeHosts.append("\(parts[0]).\(parts[1]).\(parts[2]).1") }
+        }
+        for host in probeHosts {
+            let connection = NWConnection(host: NWEndpoint.Host(host), port: 8088, using: parameters)
             connection.stateUpdateHandler = { _ in }
             connection.start(queue: queue)
             connections.append(connection)
