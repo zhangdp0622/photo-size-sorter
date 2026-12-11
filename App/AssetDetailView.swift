@@ -2,7 +2,107 @@ import SwiftUI
 import Photos
 import PhotosUI
 import AVKit
+import AVFoundation
 import UIKit
+
+/// 全局唯一的视频播放器。
+/// 崩溃根因：TabView(.page) 会回收离开的页面并重建，若每个视频页各自持有 AVPlayer，
+/// 左滑回去时旧 AVPlayer 还在播放/观察 AVPlayerItem，新页面又对同一资源新建播放器，
+/// 违反「一个 AVPlayerItem 只能归属一个 AVPlayer」的铁律，并伴随 representable 拆除时
+/// KVO 未移除就释放 → 必崩。改为单一播放器后，页面回收只影响占位视图，不影响播放器生命周期。
+@MainActor
+final class VideoPlaybackStore: ObservableObject {
+    enum PlaybackPhase: Equatable {
+        case idle
+        case loading
+        case downloading
+        case ready
+        case failed(String)
+
+        var message: String {
+            switch self {
+            case .idle: return "准备播放…"
+            case .loading: return "正在载入视频…"
+            case .downloading: return "正在从 iCloud 下载，请在 Wi-Fi 下稍候…"
+            case .ready: return ""
+            case .failed(let text): return text
+            }
+        }
+    }
+
+    @Published private(set) var player: AVPlayer?
+    @Published private(set) var phase: PlaybackPhase = .idle
+
+    private var requestID: PHImageRequestID?
+    private var generation = 0
+    private var currentAssetID: String?
+
+    /// 播放指定资源；若是当前正在播放的同一个资源，直接续播不重建。
+    func play(asset: PHAsset, assetID: String) {
+        if currentAssetID == assetID {
+            if phase == .ready { player?.play() }
+            return
+        }
+
+        currentAssetID = assetID
+        generation += 1
+        let token = generation
+
+        if let requestID {
+            PHImageManager.default().cancelImageRequest(requestID)
+            self.requestID = nil
+        }
+
+        phase = .loading
+        // 只暂停旧播放器，不立即置 nil：等新 player 就绪后一次性替换，
+        // 让 SwiftUI 在新的 VideoPlayer 挂载后才释放旧的，避免 KVO 未移除就 dealloc。
+        player?.pause()
+
+        let options = PHVideoRequestOptions()
+        options.isNetworkAccessAllowed = true
+        options.deliveryMode = .automatic
+        options.progressHandler = { [weak self] _, _, _, _ in
+            guard let self else { return }
+            DispatchQueue.main.async {
+                if token == self.generation { self.phase = .downloading }
+            }
+        }
+
+        requestID = PHImageManager.default().requestAVAsset(
+            forVideo: asset,
+            options: options
+        ) { [weak self] avAsset, _, _ in
+            guard let self else { return }
+            DispatchQueue.main.async {
+                guard token == self.generation else { return }
+                guard let avAsset else {
+                    self.phase = .failed("无法载入视频，请检查网络或稍后重试。")
+                    return
+                }
+                let newPlayer = AVPlayer(playerItem: AVPlayerItem(asset: avAsset))
+                self.player = newPlayer
+                self.phase = .ready
+                newPlayer.play()
+            }
+        }
+    }
+
+    func pause() {
+        player?.pause()
+    }
+
+    func stop() {
+        generation += 1
+        if let requestID {
+            PHImageManager.default().cancelImageRequest(requestID)
+            self.requestID = nil
+        }
+        player?.pause()
+        player = nil
+        currentAssetID = nil
+        phase = .idle
+    }
+}
 
 /// 详情页：接收当前分类排序后的完整列表，支持左右滑动切换。
 struct AssetDetailView: View {
@@ -12,6 +112,7 @@ struct AssetDetailView: View {
 
     @Environment(\.dismiss) private var dismiss
     @State private var currentIndex: Int
+    @StateObject private var videoStore = VideoPlaybackStore()
     @State private var showingDeleteConfirm = false
     @State private var deleteErrorMessage: String?
 
@@ -38,13 +139,25 @@ struct AssetDetailView: View {
                 } else {
                     TabView(selection: $currentIndex) {
                         ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-                            DetailPage(item: item)
-                                .tag(index)
+                            DetailPage(
+                                item: item,
+                                isCurrent: index == currentIndex,
+                                videoStore: videoStore
+                            )
+                            .tag(index)
                         }
                     }
                     .tabViewStyle(.page(indexDisplayMode: .automatic))
                     .indexViewStyle(.page(backgroundDisplayMode: .always))
+                    // 页码变化即切换播放源：新视频加载、非视频暂停。
+                    .onChange(of: currentIndex) { _, _ in
+                        syncVideoForCurrentPage()
+                    }
                 }
+            }
+            // 首次打开时 onChange 不触发，主动同步一次当前页视频。
+            .onAppear {
+                syncVideoForCurrentPage()
             }
             .navigationTitle(currentItem?.filename ?? "详情")
             .navigationBarTitleDisplayMode(.inline)
@@ -76,6 +189,23 @@ struct AssetDetailView: View {
             } message: {
                 Text(deleteErrorMessage ?? "未知错误")
             }
+            // 整个详情页关闭时一次性释放播放器，覆盖下滑关闭、删除后 dismiss 等所有路径。
+            .onDisappear {
+                videoStore.stop()
+            }
+        }
+    }
+
+    /// 把共享播放器的播放源同步到当前页；非视频页只暂停不释放。
+    private func syncVideoForCurrentPage() {
+        guard let item = currentItem else {
+            videoStore.stop()
+            return
+        }
+        if item.category == .video {
+            videoStore.play(asset: item.asset, assetID: item.id)
+        } else {
+            videoStore.pause()
         }
     }
 
@@ -94,9 +224,35 @@ struct AssetDetailView: View {
 
 private struct DetailPage: View {
     let item: PhotoLibraryManager.AssetItem
+    let isCurrent: Bool
+    @ObservedObject var videoStore: VideoPlaybackStore
 
     @StateObject private var loader = AssetMediaLoader()
     @Environment(\.dismiss) private var dismiss
+
+    /// 视频页：只有当前页才挂载播放器视图，相邻页仅显示黑底占位。
+    /// 这样 TabView 预加载/回收页面时，播放器不受影响——它属于上层共享 store。
+    @ViewBuilder
+    private var videoContent: some View {
+        if !isCurrent {
+            Color.black
+        } else if videoStore.phase == .ready, let player = videoStore.player {
+            VideoPlayer(player: player)
+        } else {
+            VStack(spacing: 16) {
+                if videoStore.phase == .downloading || videoStore.phase == .loading {
+                    ProgressView()
+                        .progressViewStyle(.circular)
+                        .tint(Color.white)
+                }
+                Text(videoStore.phase.message)
+                    .font(.subheadline)
+                    .foregroundStyle(Color.white.opacity(0.85))
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 32)
+            }
+        }
+    }
 
     var body: some View {
         ZStack {
@@ -122,15 +278,11 @@ private struct DetailPage: View {
                     loadingLayer
                 }
             case .video:
-                if let playerItem = loader.playerItem {
-                    VideoPlayerView(item: playerItem)
-                } else {
-                    loadingLayer
-                }
+                videoContent
             }
 
-            // 云端原件提示：只要有标记就常驻显示，直到下载完成
-            if item.needsDownload && loader.phase != .loaded {
+            // 云端原件提示：图片/动图看 loader，视频看共享播放器状态。
+            if item.needsDownload && !isCloudReady {
                 VStack {
                     Label("原件在 iCloud · 打开时将下载", systemImage: "icloud.and.arrow.down")
                         .font(.caption)
@@ -148,8 +300,18 @@ private struct DetailPage: View {
             startLoad()
         }
         .onDisappear {
-            loader.cancelAll()
+            // 视频交给共享 store 管理，这里只取消图片/动图/实况的载入。
+            if item.category != .video {
+                loader.cancelAll()
+            }
         }
+    }
+
+    private var isCloudReady: Bool {
+        if item.category == .video {
+            return !isCurrent || videoStore.phase == .ready
+        }
+        return loader.phase == .loaded
     }
 
     private var loadingLayer: some View {
@@ -190,7 +352,9 @@ private struct DetailPage: View {
         case .livePhoto:
             loader.loadLivePhoto(asset: item.asset)
         case .video:
-            loader.loadVideo(asset: item.asset)
+            // 视频由共享 VideoPlaybackStore 统一加载，这里不再创建 AVPlayerItem，
+            // 避免每个 TabView 页各自持有一个播放器导致滑动切换时崩溃。
+            break
         }
     }
 }
@@ -221,28 +385,6 @@ private struct ZoomableImageView: View {
                 .onTapGesture(count: 2) {
                     withAnimation { scale = 1; lastScale = 1 }
                 }
-        }
-    }
-}
-
-private struct VideoPlayerView: View {
-    let item: AVPlayerItem
-    @State private var player: AVPlayer?
-
-    var body: some View {
-        ZStack {
-            if let player {
-                VideoPlayer(player: player)
-            }
-        }
-        .onAppear {
-            if player == nil {
-                player = AVPlayer(playerItem: item)
-            }
-            player?.play()
-        }
-        .onDisappear {
-            player?.pause()
         }
     }
 }
