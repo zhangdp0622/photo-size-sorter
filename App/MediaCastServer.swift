@@ -2,6 +2,7 @@ import Foundation
 import Photos
 import UIKit
 import Network
+import AVFoundation
 
 #if canImport(Darwin)
 import Darwin
@@ -24,6 +25,13 @@ final class MediaCastServer: ObservableObject {
     private var listener: NWListener?
     private var provider: (@MainActor () -> [PhotoLibraryManager.AssetItem])?
     private var thumbnailCache: [String: Data] = [:]
+
+    /// 视频导出/转码任务去重：同一资源只跑一次，多个 Range 请求共享结果。
+    private var videoTasks: [String: Task<URL, Error>] = [:]
+    /// 转码失败的原因，播放页据此给出明确提示而非黑屏。
+    private var videoErrors: [String: String] = [:]
+    /// 大图 JPEG 转换结果缓存：HEIC 解码重编码很贵，同一张只做一次。
+    private var imageCache: [String: Data] = [:]
 
     private static let port: UInt16 = 8088
     private static let maxChunk = 2 * 1024 * 1024
@@ -92,6 +100,11 @@ final class MediaCastServer: ObservableObject {
         address = nil
         errorMessage = nil
         thumbnailCache.removeAll()
+        imageCache.removeAll()
+        videoErrors.removeAll()
+        // 已完成的转码文件保留在磁盘供下次复用；只取消尚未完成的内存任务。
+        videoTasks.values.forEach { $0.cancel() }
+        videoTasks.removeAll()
     }
 
     // MARK: - HTTP 连接
@@ -141,8 +154,86 @@ final class MediaCastServer: ObservableObject {
             guard let id else { return .notFound }
             return await media(for: id, request: request)
 
+        case "/status":
+            guard let id else { return .notFound }
+            return await videoStatus(for: id)
+
+        case "/prepare":
+            guard let id else { return .notFound }
+            return await prepareVideo(for: id)
+
         default:
             return .notFound
+        }
+    }
+
+    // MARK: - 视频准备（后台转码 + 状态轮询）
+
+    private struct PrepareStatus: Encodable {
+        let state: String      // preparing / ready / failed
+        let message: String
+        let percent: Int
+    }
+
+    private nonisolated static func jsonResponse<T: Encodable>(_ value: T) -> HTTPResponse {
+        let encoder = JSONEncoder()
+        let data = (try? encoder.encode(value)) ?? Data("{}".utf8)
+        return HTTPResponse(data: data, contentType: "application/json; charset=utf-8")
+    }
+
+    /// 播放页打开时调用：触发后台转码（若尚未开始），立即返回不阻塞。
+    private func prepareVideo(for id: String) async -> HTTPResponse {
+        guard let item = await item(with: id), item.category == .video else {
+            return Self.jsonResponse(PrepareStatus(state: "failed", message: "视频不存在", percent: 0))
+        }
+        startVideoTaskIfNeeded(item: item)
+        return await statusResponse(for: id)
+    }
+
+    /// 播放页轮询：返回当前转码进度/结果，不触发阻塞等待。
+    private func videoStatus(for id: String) async -> HTTPResponse {
+        await statusResponse(for: id)
+    }
+
+    private func statusResponse(for id: String) async -> HTTPResponse {
+        if videoErrors[id] != nil {
+            return Self.jsonResponse(
+                PrepareStatus(state: "failed", message: videoErrors[id] ?? "准备失败", percent: 0)
+            )
+        }
+        if Self.cachedVideoURL(for: id) != nil {
+            return Self.jsonResponse(PrepareStatus(state: "ready", message: "", percent: 100))
+        }
+        // 文件还没就绪：如果对应 item 在列表里，顺手启动任务（覆盖直接访问 /status 的情况）。
+        if let item = await item(with: id), item.category == .video {
+            startVideoTaskIfNeeded(item: item)
+        }
+        let pct = videoTasks[id] != nil ? 5 : 0
+        return Self.jsonResponse(
+            PrepareStatus(state: "preparing", message: "正在准备视频，首次需转码，请稍候…", percent: pct)
+        )
+    }
+
+    /// 后台启动一次转码任务并去重；失败原因写入 videoErrors 供轮询读取。
+    private func startVideoTaskIfNeeded(item: PhotoLibraryManager.AssetItem) {
+        guard videoTasks[item.id] == nil, videoErrors[item.id] == nil else { return }
+        guard Self.cachedVideoURL(for: item.id) == nil else { return }
+
+        let task = Task<URL, Error> { [weak self] in
+            guard let self else { throw CastError.exportFailed }
+            return try await self.transcodeVideo(asset: item.asset, id: item.id)
+        }
+        videoTasks[item.id] = task
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                _ = try await task.value
+                self.videoErrors.removeValue(forKey: item.id)
+            } catch {
+                self.videoErrors[item.id] = error.localizedDescription
+            }
+            self.videoTasks.removeValue(forKey: item.id)
         }
     }
 
@@ -201,11 +292,19 @@ final class MediaCastServer: ObservableObject {
 
         switch item.category {
         case .image, .livePhoto:
+            // HEIC 解码 + JPEG 重编码很贵，放后台线程做并缓存结果，避免阻塞主线程与其他请求。
+            if let cached = imageCache[id] {
+                return HTTPResponse(data: cached, contentType: "image/jpeg")
+            }
             guard let data = await originalData(for: item.asset) else { return .notFound }
-            // HEIC 车机浏览器普遍不认，统一转 JPEG。
-            guard let image = UIImage(data: data), let jpeg = image.jpegData(compressionQuality: 0.9) else {
+            let jpeg: Data? = await Task.detached(priority: .userInitiated) {
+                guard let image = UIImage(data: data) else { return nil }
+                return image.jpegData(compressionQuality: 0.85)
+            }.value
+            guard let jpeg else {
                 return HTTPResponse(data: data, contentType: "application/octet-stream")
             }
+            imageCache[id] = jpeg
             return HTTPResponse(data: jpeg, contentType: "image/jpeg")
 
         case .gif:
@@ -213,13 +312,30 @@ final class MediaCastServer: ObservableObject {
             return HTTPResponse(data: data, contentType: "image/gif")
 
         case .video:
+            // 播放页会先轮询 /status 等转码完成；这里若尚未就绪则等待同一任务，避免重复导出。
+            if let url = Self.cachedVideoURL(for: id) {
+                return Self.fileResponse(fileURL: url, request: request, maxChunk: Self.maxChunk)
+            }
+            startVideoTaskIfNeeded(item: item)
+            guard let task = videoTasks[id] else {
+                return Self.serviceUnavailable("视频准备失败，请重试")
+            }
             do {
-                let fileURL = try await ensureVideoFile(for: item.asset)
-                return Self.fileResponse(fileURL: fileURL, request: request, maxChunk: Self.maxChunk)
+                let url = try await task.value
+                return Self.fileResponse(fileURL: url, request: request, maxChunk: Self.maxChunk)
             } catch {
-                return .notFound
+                return Self.serviceUnavailable("视频准备失败：\(error.localizedDescription)")
             }
         }
+    }
+
+    private nonisolated static func serviceUnavailable(_ message: String) -> HTTPResponse {
+        HTTPResponse(
+            data: Data(message.utf8),
+            status: "503 Service Unavailable",
+            contentType: "text/plain; charset=utf-8",
+            extraHeaders: ["Retry-After": "2"]
+        )
     }
 
     private nonisolated func originalData(for asset: PHAsset) async -> Data? {
@@ -236,45 +352,64 @@ final class MediaCastServer: ObservableObject {
         return await once.wait()
     }
 
-    /// 视频先落地到 Caches，再按 Range 分段读出，避免把几百 MB 一次性装进内存。
-    private nonisolated func ensureVideoFile(for asset: PHAsset) async throws -> URL {
-        let resources = PHAssetResource.assetResources(for: asset)
-        guard let videoResource = resources.first(where: { $0.type == .video }) else {
-            throw CastError.noVideoResource
-        }
+    /// 已转码好的 MP4 缓存路径（Caches 会被系统清理，用 Application Support 更稳）。
+    private nonisolated static func cachedVideoURL(for id: String) -> URL? {
+        let folder = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("PhotoCast", isDirectory: true)
+        let safeName = id.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? id
+        // 转码后统一 .mp4（H.264/AAC），与 fileResponse 声明的 video/mp4 一致。
+        let url = folder.appendingPathComponent(safeName).appendingPathExtension("mp4")
+        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+    }
 
-        let folder = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+    /// 把相册视频转码为 H.264/AAC 的 MP4 并开启 faststart（moov 前置）。
+    /// 这一步解决两个黑屏根因：① HEVC/MOV 车机浏览器解不了；② moov 在尾部无法边下边播。
+    /// 用 AVAssetExportSession 直接读 PHAsset 对应的 AVAsset，不再 writeData 全量落地原片。
+    private nonisolated func transcodeVideo(asset: PHAsset, id: String) async throws -> URL {
+        let avAsset: AVAsset? = await withCheckedContinuation { (continuation: CheckedContinuation<AVAsset?, Never>) in
+            let options = PHVideoRequestOptions()
+            options.version = .current
+            options.deliveryMode = .highQualityFormat
+            options.isNetworkAccessAllowed = true
+            PHImageManager.default().requestAVAsset(forVideo: asset, options: options) { result, _, _ in
+                continuation.resume(returning: result)
+            }
+        }
+        guard let avAsset else { throw CastError.noVideoResource }
+
+        let folder = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("PhotoCast", isDirectory: true)
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let safeName = id.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? id
+        let target = folder.appendingPathComponent(safeName).appendingPathExtension("mp4")
 
-        let safeName = asset.localIdentifier
-            .addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? UUID().uuidString
-        let ext = (videoResource.originalFilename as NSString).pathExtension.lowercased()
-        let fileURL = folder.appendingPathComponent(safeName)
-            .appendingPathExtension(ext.isEmpty ? "mov" : ext)
-
-        if FileManager.default.fileExists(atPath: fileURL.path) { return fileURL }
-
-        // iOS SDK 中「写文件」的 API 是 writeData(for:toFile:options:completionHandler:)，
-        // 不存在 requestData(...toFile:...)；后者只有 dataReceivedHandler 版本，参数标签不匹配会编译失败。
-        // 显式标注 CheckedContinuation<Void, Error>，避免闭包内 resume()/resume(throwing:) 泛型推断失败。
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            let options = PHAssetResourceRequestOptions()
-            options.isNetworkAccessAllowed = true
-            PHAssetResourceManager.default().writeData(
-                for: videoResource,
-                toFile: fileURL,
-                options: options,
-                completionHandler: { error in
-                    if let error {
-                        continuation.resume(throwing: error)
-                    } else {
-                        continuation.resume(returning: ())
-                    }
-                }
-            )
+        // MediumQuality 是分辨率无关的 H.264/AAC 预设，兼容性最好且比 HighestQuality 快很多；
+        // 车机屏幕看片足够清晰，避免几百 MB 的 4K 原片转码耗时过长。
+        guard let exporter = AVAssetExportSession(asset: avAsset, presetName: AVAssetExportPresetMediumQuality) else {
+            throw CastError.exportFailed
         }
-        return fileURL
+        exporter.outputURL = target
+        exporter.outputFileType = .mp4
+        // faststart：把 moov atom 移到文件头，浏览器拿到头部即可开始播放，无需等整段下完。
+        exporter.shouldOptimizeForNetworkUse = true
+        // 若上一次转码中断留下残片，先清掉，否则 export 会因目标已存在而失败。
+        try? FileManager.default.removeItem(at: target)
+
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            exporter.exportAsynchronously {
+                switch exporter.status {
+                case .completed:
+                    continuation.resume(returning: ())
+                case .failed:
+                    continuation.resume(throwing: exporter.error ?? CastError.exportFailed)
+                case .cancelled:
+                    continuation.resume(throwing: CastError.exportCancelled)
+                default:
+                    break
+                }
+            }
+        }
+        return target
     }
 
     /// 解析 Range 并返回 206 分段响应；车机浏览器拖动进度条依赖这个。
@@ -382,10 +517,72 @@ final class MediaCastServer: ObservableObject {
         <!doctype html>
         <html lang="zh-CN"><head><meta charset="utf-8">
         <meta name="viewport" content="width=device-width,initial-scale=1">
-        <title>视频播放</title></head>
-        <body style="margin:0;background:#000">
-        <video controls autoplay playsinline style="width:100vw;height:100vh"
-               src="/media?id=\(encoded)"></video>
+        <title>视频播放</title>
+        <style>
+        html,body{margin:0;height:100%;background:#000;color:#eee;font-family:system-ui,sans-serif}
+        #stage{position:relative;width:100vw;height:100vh}
+        video{width:100%;height:100%;background:#000}
+        #mask{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;background:#000}
+        .spin{width:38px;height:38px;border:3px solid #444;border-top-color:#fff;border-radius:50%;animation:r .9s linear infinite}
+        @keyframes r{to{transform:rotate(360deg)}}
+        #msg{font-size:14px;color:#bbb;padding:0 24px;text-align:center;line-height:1.6}
+        #err{color:#ff9f9f;display:none;font-size:14px;padding:0 24px;text-align:center;line-height:1.6}
+        button{margin-top:8px;padding:8px 20px;font-size:14px;color:#fff;background:#2c2c2e;border:0;border-radius:8px}
+        </style></head><body>
+        <div id="stage">
+          <video id="v" controls playsinline></video>
+          <div id="mask">
+            <div class="spin" id="spin"></div>
+            <div id="msg">正在准备视频…</div>
+            <div id="err"></div>
+            <button id="retry" style="display:none" onclick="location.reload()">重试</button>
+          </div>
+        </div>
+        <script>
+        (function(){
+          var v=document.getElementById('v'), mask=document.getElementById('mask'),
+              spin=document.getElementById('spin'), msg=document.getElementById('msg'),
+              err=document.getElementById('err'), retry=document.getElementById('retry'),
+              started=false, tries=0;
+          var id='\(encoded)';
+          function fail(text){
+            spin.style.display='none'; msg.style.display='none';
+            err.style.display='block'; err.textContent=text; retry.style.display='inline-block';
+          }
+          function poll(){
+            fetch('/status?id='+encodeURIComponent(id),{cache:'no-store'})
+              .then(function(r){return r.json()})
+              .then(function(s){
+                if(s.state==='ready'){
+                  if(started) return; started=true;
+                  mask.style.display='none';
+                  v.src='/media?id='+encodeURIComponent(id);
+                  v.play().catch(function(){});
+                }else if(s.state==='failed'){
+                  fail(s.message||'视频准备失败');
+                }else{
+                  tries++;
+                  msg.textContent=(s.message||'正在准备视频…')+'（'+tries+'）';
+                  setTimeout(poll,1500);
+                }
+              })
+              .catch(function(){ setTimeout(poll,2000); });
+          }
+          fetch('/prepare?id='+encodeURIComponent(id),{cache:'no-store'})
+            .then(function(r){return r.json()})
+            .then(function(s){
+              if(s.state==='ready'){
+                started=true; mask.style.display='none';
+                v.src='/media?id='+encodeURIComponent(id); v.play().catch(function(){});
+              }else if(s.state==='failed'){ fail(s.message||'视频准备失败'); }
+              else { msg.textContent=s.message||'正在准备视频…'; poll(); }
+            })
+            .catch(function(){ poll(); });
+          v.addEventListener('error',function(){
+            fail('视频已就绪，但车机浏览器无法解码此格式。若持续失败，请换一个视频或改用系统「照片」App 播放。');
+          });
+        })();
+        </script>
         </body></html>
         """
     }
@@ -480,8 +677,21 @@ private struct HTTPResponse {
     }
 }
 
-private enum CastError: Error {
+private enum CastError: Error, LocalizedError {
     case noVideoResource
+    case exportFailed
+    case exportCancelled
+
+    var errorDescription: String? {
+        switch self {
+        case .noVideoResource:
+            return "找不到可导出的视频资源"
+        case .exportFailed:
+            return "视频转码失败，请确认该视频可正常播放后重试"
+        case .exportCancelled:
+            return "视频转码已取消"
+        }
+    }
 }
 
 /// Photos 的回调可能多次触发，也可能早于 wait() 到达。
